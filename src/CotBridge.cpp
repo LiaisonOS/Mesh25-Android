@@ -220,6 +220,12 @@ void CotBridge::setInbound(bool on, int bindPort, const QString &targetRoom)
                 emit inboundNote("ATAK truststore: " + where + " (pw atakatak) — import it in ATAK once");
             else
                 emit inboundNote("ATAK truststore export: " + expErr);
+            QString cliErr;
+            const QString cli = TakIdentity::exportClientCert(&cliErr);
+            if (!cli.isEmpty())
+                emit inboundNote("ATAK client cert: " + cli + " (pw atakatak)");
+            else
+                emit inboundNote("ATAK client cert export: " + cliErr);
         } else {
             emit inboundNote("TAK TLS identity: " + idErr);
         }

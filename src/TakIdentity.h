@@ -24,4 +24,9 @@ QByteArray keyPem();
 // user-visible location, or an empty string with *err set.
 QString exportTruststore(QString *err = nullptr);
 
+// Build mesh25-client.p12 (password "atakatak"): a throwaway client identity
+// signed by this phone's CA, for ATAK's "client certificate" slot. The bridge
+// runs VerifyNone, so this cert grants nothing — it only satisfies ATAK's UI.
+QString exportClientCert(QString *err = nullptr);
+
 } // namespace TakIdentity

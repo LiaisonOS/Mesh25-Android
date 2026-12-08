@@ -35,9 +35,40 @@ QString dataDir()
     QDir().mkpath(d);
     return d;
 }
-QString certPath() { return dataDir() + "/tak-server.crt"; }
-QString keyPath()  { return dataDir() + "/tak-server.key"; }
-QString p12Path()  { return dataDir() + "/mesh25-truststore.p12"; }
+QString certPath()      { return dataDir() + "/tak-server.crt"; }
+QString keyPath()       { return dataDir() + "/tak-server.key"; }
+QString p12Path()       { return dataDir() + "/mesh25-truststore.p12"; }
+QString clientP12Path() { return dataDir() + "/mesh25-client.p12"; }
+
+// Hand a finished file to the user: public Downloads on Android.
+QString pushToDownloads(const QString &src, const QString &name, const QString &mime,
+                        QString *err)
+{
+#ifdef Q_OS_ANDROID
+    QJniObject c = QNativeInterface::QAndroidApplication::context();
+    QJniObject jSrc  = QJniObject::fromString(src);
+    QJniObject jName = QJniObject::fromString(name);
+    QJniObject jMime = QJniObject::fromString(mime);
+    QJniObject res = QJniObject::callStaticObjectMethod(
+        "com/liaisonos/mesh25/Mesh25Files", "saveToDownloads",
+        "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+        c.object(), jSrc.object<jstring>(), jName.object<jstring>(), jMime.object<jstring>());
+    QString out = res.isValid() ? res.toString() : QString();
+    if (out.isEmpty() && err) *err = "Downloads export failed (kept at " + src + ")";
+    return out;
+#else
+    Q_UNUSED(name); Q_UNUSED(mime); Q_UNUSED(err);
+    return src;
+#endif
+}
+
+bool writeP12(PKCS12 *p12, const QString &path)
+{
+    BIO *bp = BIO_new_file(path.toLocal8Bit().constData(), "wb");
+    bool wrote = bp && i2d_PKCS12_bio(bp, p12);
+    if (bp) BIO_free(bp);
+    return wrote;
+}
 
 bool addExt(X509 *cert, int nid, const char *value)
 {
@@ -179,27 +210,97 @@ QString exportTruststore(QString *err)
     X509_free(cert);
     if (!p12) return fail("PKCS12_create failed");
 
-    BIO *bp = BIO_new_file(p12Path().toLocal8Bit().constData(), "wb");
-    bool wrote = bp && i2d_PKCS12_bio(bp, p12);
-    if (bp) BIO_free(bp);
+    bool wrote = writeP12(p12, p12Path());
     PKCS12_free(p12);
     if (!wrote) return fail("cannot write " + p12Path());
 
-#ifdef Q_OS_ANDROID
-    QJniObject c = QNativeInterface::QAndroidApplication::context();
-    QJniObject jSrc  = QJniObject::fromString(p12Path());
-    QJniObject jName = QJniObject::fromString("mesh25-truststore.p12");
-    QJniObject jMime = QJniObject::fromString("application/x-pkcs12");
-    QJniObject res = QJniObject::callStaticObjectMethod(
-        "com/liaisonos/mesh25/Mesh25Files", "saveToDownloads",
-        "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-        c.object(), jSrc.object<jstring>(), jName.object<jstring>(), jMime.object<jstring>());
-    QString out = res.isValid() ? res.toString() : QString();
-    if (out.isEmpty()) return fail("Downloads export failed (kept at " + p12Path() + ")");
-    return out;
-#else
-    return p12Path();
-#endif
+    return pushToDownloads(p12Path(), "mesh25-truststore.p12",
+                           "application/x-pkcs12", err);
+}
+
+QString exportClientCert(QString *err)
+{
+    auto fail = [&](const QString &m) { if (err) *err = m; return QString(); };
+    if (!ensure(err)) return QString();
+
+    // Reuse the client p12 built on a previous start.
+    if (QFile::exists(clientP12Path()))
+        return pushToDownloads(clientP12Path(), "mesh25-client.p12",
+                               "application/x-pkcs12", err);
+
+    // Load this phone's CA (the server identity) to sign the client cert with.
+    BIO *bc = BIO_new_mem_buf(g_certPem.constData(), g_certPem.size());
+    X509 *ca = PEM_read_bio_X509(bc, nullptr, nullptr, nullptr);
+    BIO_free(bc);
+    BIO *bk = BIO_new_mem_buf(g_keyPem.constData(), g_keyPem.size());
+    EVP_PKEY *caKey = PEM_read_bio_PrivateKey(bk, nullptr, nullptr, nullptr);
+    BIO_free(bk);
+    if (!ca || !caKey) {
+        if (ca) X509_free(ca);
+        if (caKey) EVP_PKEY_free(caKey);
+        return fail("stored identity unreadable");
+    }
+
+    EVP_PKEY *pkey = EVP_RSA_gen(2048);
+    X509 *cert = pkey ? X509_new() : nullptr;
+    if (!cert) {
+        if (pkey) EVP_PKEY_free(pkey);
+        X509_free(ca); EVP_PKEY_free(caKey);
+        return fail("client keygen failed");
+    }
+
+    X509_set_version(cert, 2);
+    unsigned char serial[8];
+    RAND_bytes(serial, sizeof serial);
+    serial[0] &= 0x7F;
+    BIGNUM *bn = BN_bin2bn(serial, sizeof serial, nullptr);
+    BN_to_ASN1_INTEGER(bn, X509_get_serialNumber(cert));
+    BN_free(bn);
+    X509_gmtime_adj(X509_getm_notBefore(cert), -60L * 60 * 24);
+    X509_gmtime_adj(X509_getm_notAfter(cert), 60L * 60 * 24 * 3650);
+
+    X509_NAME *name = X509_get_subject_name(cert);
+    auto add = [&](const char *field, const char *val) {
+        X509_NAME_add_entry_by_txt(name, field, MBSTRING_ASC,
+                                   reinterpret_cast<const unsigned char *>(val), -1, -1, 0);
+    };
+    add("C", "CA"); add("O", "LiaisonOS"); add("OU", "Mesh25"); add("CN", "mesh25-client");
+    X509_set_issuer_name(cert, X509_get_subject_name(ca));
+    X509_set_pubkey(cert, pkey);
+
+    X509V3_CTX ctx;
+    X509V3_set_ctx_nodb(&ctx);
+    X509V3_set_ctx(&ctx, ca, cert, nullptr, nullptr, 0);
+    auto addX = [&](int nid, const char *value) {
+        X509_EXTENSION *ex = X509V3_EXT_conf_nid(nullptr, &ctx, nid, value);
+        if (!ex) return false;
+        X509_add_ext(cert, ex, -1);
+        X509_EXTENSION_free(ex);
+        return true;
+    };
+    bool ok = addX(NID_basic_constraints, "critical,CA:FALSE")
+           && addX(NID_key_usage, "digitalSignature")
+           && addX(NID_ext_key_usage, "clientAuth")
+           && X509_sign(cert, caKey, EVP_sha256());
+
+    PKCS12 *p12 = nullptr;
+    if (ok) {
+        STACK_OF(X509) *cas = sk_X509_new_null();
+        sk_X509_push(cas, ca);
+        p12 = PKCS12_create("atakatak", "mesh25-client", pkey, cert, cas,
+                            NID_pbe_WithSHA1And3_Key_TripleDES_CBC,
+                            NID_pbe_WithSHA1And3_Key_TripleDES_CBC,
+                            PKCS12_DEFAULT_ITER, -1, 0);
+        sk_X509_free(cas);
+    }
+    bool wrote = p12 && writeP12(p12, clientP12Path());
+    if (p12) PKCS12_free(p12);
+    X509_free(cert); EVP_PKEY_free(pkey);
+    X509_free(ca); EVP_PKEY_free(caKey);
+    if (!wrote) return fail("client p12 build failed");
+
+    return pushToDownloads(clientP12Path(), "mesh25-client.p12",
+                           "application/x-pkcs12", err);
 }
 
 } // namespace TakIdentity
