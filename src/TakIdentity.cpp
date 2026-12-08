@@ -20,6 +20,7 @@
 #include <openssl/x509v3.h>
 
 #ifdef Q_OS_ANDROID
+#include <QCoreApplication>
 #include <QJniObject>
 #endif
 
