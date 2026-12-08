@@ -70,6 +70,6 @@ set_target_properties(Mesh25 PROPERTIES
     # edge-to-edge; revisit when we move to Qt 6.9.
     QT_ANDROID_TARGET_SDK_VERSION 34
     QT_ANDROID_MIN_SDK_VERSION 26
-    QT_ANDROID_VERSION_NAME "0.1"
-    QT_ANDROID_VERSION_CODE 1
+    QT_ANDROID_VERSION_NAME "1.1"
+    QT_ANDROID_VERSION_CODE 2
 )
