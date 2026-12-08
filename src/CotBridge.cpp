@@ -210,7 +210,10 @@ void CotBridge::setInbound(bool on, int bindPort, const QString &targetRoom)
         QString idErr;
         if (TakIdentity::ensure(&idErr)) {
             QSslConfiguration cfg = QSslConfiguration::defaultConfiguration();
-            cfg.setLocalCertificate(QSslCertificate(TakIdentity::certPem(), QSsl::Pem));
+            // Serve the full chain (leaf + Mesh25-CA): ATAK validates the leaf
+            // against the CA it imported from the truststore.
+            cfg.setLocalCertificateChain(
+                QSslCertificate::fromData(TakIdentity::certChainPem(), QSsl::Pem));
             cfg.setPrivateKey(QSslKey(TakIdentity::keyPem(), QSsl::Rsa, QSsl::Pem));
             cfg.setPeerVerifyMode(QSslSocket::VerifyNone);   // accept ATAK's client cert without checking
             m_takServer->setSslConfiguration(cfg);

@@ -14,10 +14,13 @@ namespace TakIdentity {
 // Load the identity from app data, generating it on first run.
 bool ensure(QString *err = nullptr);
 
-// PEM of the self-signed server certificate / its private key.
-// Empty until ensure() has succeeded.
+// PEM of the server leaf certificate / its private key / the Mesh25-CA that
+// signed it. Empty until ensure() has succeeded. certChainPem() is leaf+CA,
+// ready for QSslConfiguration::setLocalCertificateChain.
 QByteArray certPem();
 QByteArray keyPem();
+QByteArray caCertPem();
+QByteArray certChainPem();
 
 // Build mesh25-truststore.p12 (cert only, password "atakatak") and place it
 // where ATAK's import can find it (public Downloads on Android). Returns the

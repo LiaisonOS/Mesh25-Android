@@ -26,8 +26,13 @@
 
 namespace {
 
-QByteArray g_certPem;
-QByteArray g_keyPem;
+// Two-tier, like a real TAK server: Mesh25-CA signs a separate server cert.
+// ATAK's validator wants a leaf signed by the truststore CA, not the CA
+// served as its own leaf.
+QByteArray g_caPem;     // Mesh25-CA certificate
+QByteArray g_caKeyPem;  // Mesh25-CA key (signs the client cert on demand)
+QByteArray g_certPem;   // server leaf certificate (CN=mesh25)
+QByteArray g_keyPem;    // server leaf key
 
 QString dataDir()
 {
@@ -35,6 +40,8 @@ QString dataDir()
     QDir().mkpath(d);
     return d;
 }
+QString caCertPath()    { return dataDir() + "/mesh25-ca.crt"; }
+QString caKeyPath()     { return dataDir() + "/mesh25-ca.key"; }
 QString certPath()      { return dataDir() + "/tak-server.crt"; }
 QString keyPath()       { return dataDir() + "/tak-server.key"; }
 QString p12Path()       { return dataDir() + "/mesh25-truststore.p12"; }
@@ -62,9 +69,8 @@ QString pushToDownloads(const QString &src, const QString &name, const QString &
 #endif
 }
 
-// ATAK (BouncyCastle) rejects a p12 without an integrity MAC, and the classic
-// TAK tooling ships SHA1 MACs — not OpenSSL 3's SHA-256 default. Re-MAC ours
-// to match before it goes out.
+// ATAK (BouncyCastle) rejects a p12 without an integrity MAC, and classic
+// TAK tooling ships SHA1 MACs — not OpenSSL 3's SHA-256 default.
 bool macP12(PKCS12 *p12, const char *pass)
 {
     return PKCS12_set_mac(p12, pass, -1, nullptr, 0,
@@ -79,15 +85,50 @@ bool writeP12(PKCS12 *p12, const QString &path)
     return wrote;
 }
 
-bool addExt(X509 *cert, int nid, const char *value)
+QByteArray certToPem(X509 *c)
 {
-    X509V3_CTX ctx;
-    X509V3_set_ctx_nodb(&ctx);
-    X509V3_set_ctx(&ctx, cert, cert, nullptr, nullptr, 0); // self-signed: issuer = subject
-    X509_EXTENSION *ex = X509V3_EXT_conf_nid(nullptr, &ctx, nid, value);
-    if (!ex) return false;
-    X509_add_ext(cert, ex, -1);
-    X509_EXTENSION_free(ex);
+    BIO *b = BIO_new(BIO_s_mem());
+    PEM_write_bio_X509(b, c);
+    char *p = nullptr; long n = BIO_get_mem_data(b, &p);
+    QByteArray out(p, int(n));
+    BIO_free(b);
+    return out;
+}
+
+QByteArray keyToPem(EVP_PKEY *k)
+{
+    BIO *b = BIO_new(BIO_s_mem());
+    PEM_write_bio_PrivateKey(b, k, nullptr, nullptr, 0, nullptr, nullptr);
+    char *p = nullptr; long n = BIO_get_mem_data(b, &p);
+    QByteArray out(p, int(n));
+    BIO_free(b);
+    return out;
+}
+
+X509 *pemToCert(const QByteArray &pem)
+{
+    BIO *b = BIO_new_mem_buf(pem.constData(), pem.size());
+    X509 *c = PEM_read_bio_X509(b, nullptr, nullptr, nullptr);
+    BIO_free(b);
+    return c;
+}
+
+EVP_PKEY *pemToKey(const QByteArray &pem)
+{
+    BIO *b = BIO_new_mem_buf(pem.constData(), pem.size());
+    EVP_PKEY *k = PEM_read_bio_PrivateKey(b, nullptr, nullptr, nullptr);
+    BIO_free(b);
+    return k;
+}
+
+bool writePem(const QString &path, const QByteArray &pem, bool secret)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+    f.write(pem);
+    f.close();
+    if (secret)
+        f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     return true;
 }
 
@@ -103,15 +144,12 @@ QByteArray sanString()
     return san;
 }
 
-bool generate(QString *err)
+// Build a certificate. issuerCert/issuerKey null = self-signed (the CA).
+X509 *makeCert(EVP_PKEY *pkey, const char *cn, X509 *issuerCert, EVP_PKEY *issuerKey,
+               bool isCa, const char *eku, const QByteArray &san)
 {
-    auto fail = [&](const QString &m) { if (err) *err = m; return false; };
-
-    EVP_PKEY *pkey = EVP_RSA_gen(2048);
-    if (!pkey) return fail("RSA keygen failed");
-
     X509 *cert = X509_new();
-    if (!cert) { EVP_PKEY_free(pkey); return fail("X509_new failed"); }
+    if (!cert) return nullptr;
 
     X509_set_version(cert, 2); // v3
 
@@ -122,59 +160,87 @@ bool generate(QString *err)
     BN_to_ASN1_INTEGER(bn, X509_get_serialNumber(cert));
     BN_free(bn);
 
-    X509_gmtime_adj(X509_getm_notBefore(cert), -60L * 60 * 24);        // 1 day back (clock skew)
-    X509_gmtime_adj(X509_getm_notAfter(cert), 60L * 60 * 24 * 3650);   // 10 years
+    X509_gmtime_adj(X509_getm_notBefore(cert), -60L * 60 * 24);       // 1 day back (clock skew)
+    X509_gmtime_adj(X509_getm_notAfter(cert), 60L * 60 * 24 * 3650);  // 10 years
 
     X509_NAME *name = X509_get_subject_name(cert);
     auto add = [&](const char *field, const char *val) {
         X509_NAME_add_entry_by_txt(name, field, MBSTRING_ASC,
                                    reinterpret_cast<const unsigned char *>(val), -1, -1, 0);
     };
-    add("C", "CA"); add("O", "LiaisonOS"); add("OU", "Mesh25"); add("CN", "Mesh25-CA");
-    X509_set_issuer_name(cert, name); // self-signed
-
+    add("C", "CA"); add("O", "LiaisonOS"); add("OU", "Mesh25"); add("CN", cn);
+    X509_set_issuer_name(cert, issuerCert ? X509_get_subject_name(issuerCert) : name);
     X509_set_pubkey(cert, pkey);
 
-    // Its own root: the same cert is served by the bridge AND imported into
-    // ATAK's truststore, so it must carry CA:TRUE.
-    bool ok = addExt(cert, NID_basic_constraints, "critical,CA:TRUE")
-           && addExt(cert, NID_key_usage, "digitalSignature,keyEncipherment,keyCertSign")
-           && addExt(cert, NID_ext_key_usage, "serverAuth,clientAuth")
-           && addExt(cert, NID_subject_key_identifier, "hash")
-           && addExt(cert, NID_subject_alt_name, sanString().constData());
-    if (!ok || !X509_sign(cert, pkey, EVP_sha256())) {
-        X509_free(cert); EVP_PKEY_free(pkey);
-        return fail("certificate build/sign failed");
+    X509V3_CTX ctx;
+    X509V3_set_ctx_nodb(&ctx);
+    X509V3_set_ctx(&ctx, issuerCert ? issuerCert : cert, cert, nullptr, nullptr, 0);
+    auto addExt = [&](int nid, const char *value) {
+        X509_EXTENSION *ex = X509V3_EXT_conf_nid(nullptr, &ctx, nid, value);
+        if (!ex) return false;
+        X509_add_ext(cert, ex, -1);
+        X509_EXTENSION_free(ex);
+        return true;
+    };
+
+    bool ok = addExt(NID_basic_constraints, isCa ? "critical,CA:TRUE" : "critical,CA:FALSE")
+           && addExt(NID_key_usage, isCa ? "keyCertSign,cRLSign,digitalSignature"
+                                         : "digitalSignature,keyEncipherment")
+           && addExt(NID_subject_key_identifier, "hash");
+    if (ok && eku) ok = addExt(NID_ext_key_usage, eku);
+    if (ok && !san.isEmpty()) ok = addExt(NID_subject_alt_name, san.constData());
+    if (!ok || !X509_sign(cert, issuerKey ? issuerKey : pkey, EVP_sha256())) {
+        X509_free(cert);
+        return nullptr;
+    }
+    return cert;
+}
+
+bool generate(QString *err)
+{
+    auto fail = [&](const QString &m) { if (err) *err = m; return false; };
+
+    EVP_PKEY *caKey = EVP_RSA_gen(2048);
+    X509 *ca = caKey ? makeCert(caKey, "Mesh25-CA", nullptr, nullptr,
+                                true, nullptr, QByteArray()) : nullptr;
+    if (!ca) {
+        if (caKey) EVP_PKEY_free(caKey);
+        return fail("CA generation failed");
     }
 
-    // PEM out, through memory BIOs so QFile controls paths and permissions.
-    auto bioToArray = [](BIO *b) {
-        char *p = nullptr; long n = BIO_get_mem_data(b, &p);
-        return QByteArray(p, int(n));
-    };
-    BIO *bc = BIO_new(BIO_s_mem());
-    PEM_write_bio_X509(bc, cert);
-    g_certPem = bioToArray(bc);
-    BIO_free(bc);
+    EVP_PKEY *srvKey = EVP_RSA_gen(2048);
+    X509 *srv = srvKey ? makeCert(srvKey, "mesh25", ca, caKey,
+                                  false, "serverAuth,clientAuth", sanString()) : nullptr;
+    if (!srv) {
+        if (srvKey) EVP_PKEY_free(srvKey);
+        X509_free(ca); EVP_PKEY_free(caKey);
+        return fail("server certificate generation failed");
+    }
 
-    BIO *bk = BIO_new(BIO_s_mem());
-    PEM_write_bio_PrivateKey(bk, pkey, nullptr, nullptr, 0, nullptr, nullptr);
-    g_keyPem = bioToArray(bk);
-    BIO_free(bk);
+    g_caPem    = certToPem(ca);
+    g_caKeyPem = keyToPem(caKey);
+    g_certPem  = certToPem(srv);
+    g_keyPem   = keyToPem(srvKey);
+    X509_free(srv); EVP_PKEY_free(srvKey);
+    X509_free(ca);  EVP_PKEY_free(caKey);
+    if (g_caPem.isEmpty() || g_caKeyPem.isEmpty() || g_certPem.isEmpty() || g_keyPem.isEmpty())
+        return fail("PEM encode failed");
 
-    X509_free(cert);
-    EVP_PKEY_free(pkey);
-    if (g_certPem.isEmpty() || g_keyPem.isEmpty()) return fail("PEM encode failed");
+    if (!writePem(caCertPath(), g_caPem, false))   return fail("cannot write " + caCertPath());
+    if (!writePem(caKeyPath(), g_caKeyPem, true))  return fail("cannot write " + caKeyPath());
+    if (!writePem(certPath(), g_certPem, false))   return fail("cannot write " + certPath());
+    if (!writePem(keyPath(), g_keyPem, true))      return fail("cannot write " + keyPath());
 
-    QFile fc(certPath());
-    if (!fc.open(QIODevice::WriteOnly | QIODevice::Truncate)) return fail("cannot write " + certPath());
-    fc.write(g_certPem); fc.close();
-
-    QFile fk(keyPath());
-    if (!fk.open(QIODevice::WriteOnly | QIODevice::Truncate)) return fail("cannot write " + keyPath());
-    fk.write(g_keyPem); fk.close();
-    fk.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    // The exports pair with this identity: drop any built for an older one.
+    QFile::remove(p12Path());
+    QFile::remove(clientP12Path());
     return true;
+}
+
+QByteArray readAll(const QString &path)
+{
+    QFile f(path);
+    return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
 }
 
 } // namespace
@@ -183,40 +249,42 @@ namespace TakIdentity {
 
 bool ensure(QString *err)
 {
-    if (!g_certPem.isEmpty() && !g_keyPem.isEmpty()) return true;
-    QFile fc(certPath()), fk(keyPath());
-    if (fc.open(QIODevice::ReadOnly) && fk.open(QIODevice::ReadOnly)) {
-        g_certPem = fc.readAll();
-        g_keyPem = fk.readAll();
-        if (!g_certPem.isEmpty() && !g_keyPem.isEmpty()) return true;
-        g_certPem.clear(); g_keyPem.clear();
-    }
+    if (!g_certPem.isEmpty()) return true;
+    // All four pieces, or regenerate the lot (also migrates the early
+    // single-cert layout, which had no CA files).
+    g_caPem    = readAll(caCertPath());
+    g_caKeyPem = readAll(caKeyPath());
+    g_certPem  = readAll(certPath());
+    g_keyPem   = readAll(keyPath());
+    if (!g_caPem.isEmpty() && !g_caKeyPem.isEmpty()
+        && !g_certPem.isEmpty() && !g_keyPem.isEmpty())
+        return true;
+    g_caPem.clear(); g_caKeyPem.clear(); g_certPem.clear(); g_keyPem.clear();
     return generate(err);
 }
 
-QByteArray certPem() { return g_certPem; }
-QByteArray keyPem()  { return g_keyPem; }
+QByteArray certPem()      { return g_certPem; }
+QByteArray keyPem()       { return g_keyPem; }
+QByteArray caCertPem()    { return g_caPem; }
+QByteArray certChainPem() { return g_certPem + g_caPem; }
 
 QString exportTruststore(QString *err)
 {
     auto fail = [&](const QString &m) { if (err) *err = m; return QString(); };
     if (!ensure(err)) return QString();
 
-    BIO *bc = BIO_new_mem_buf(g_certPem.constData(), g_certPem.size());
-    X509 *cert = PEM_read_bio_X509(bc, nullptr, nullptr, nullptr);
-    BIO_free(bc);
-    if (!cert) return fail("stored certificate unreadable");
+    X509 *ca = pemToCert(g_caPem);
+    if (!ca) return fail("stored CA unreadable");
 
-    // Cert-only bag (no key), classic SHA1/3DES encoding — the one ATAK's
-    // BouncyCastle importer is known to accept.
+    // CA-only bag (no key), classic SHA1/3DES encoding like TAK tooling.
     STACK_OF(X509) *cas = sk_X509_new_null();
-    sk_X509_push(cas, cert);
+    sk_X509_push(cas, ca);
     PKCS12 *p12 = PKCS12_create("atakatak", "Mesh25-CA", nullptr, nullptr, cas,
                                 NID_pbe_WithSHA1And3_Key_TripleDES_CBC,
                                 NID_pbe_WithSHA1And3_Key_TripleDES_CBC,
                                 PKCS12_DEFAULT_ITER, PKCS12_DEFAULT_ITER, 0);
     sk_X509_free(cas);
-    X509_free(cert);
+    X509_free(ca);
     if (!p12) return fail("PKCS12_create failed");
 
     bool wrote = macP12(p12, "atakatak") && writeP12(p12, p12Path());
@@ -246,63 +314,19 @@ QString exportClientCert(QString *err)
         QFile::remove(clientP12Path());
     }
 
-    // Load this phone's CA (the server identity) to sign the client cert with.
-    BIO *bc = BIO_new_mem_buf(g_certPem.constData(), g_certPem.size());
-    X509 *ca = PEM_read_bio_X509(bc, nullptr, nullptr, nullptr);
-    BIO_free(bc);
-    BIO *bk = BIO_new_mem_buf(g_keyPem.constData(), g_keyPem.size());
-    EVP_PKEY *caKey = PEM_read_bio_PrivateKey(bk, nullptr, nullptr, nullptr);
-    BIO_free(bk);
+    X509 *ca = pemToCert(g_caPem);
+    EVP_PKEY *caKey = pemToKey(g_caKeyPem);
     if (!ca || !caKey) {
         if (ca) X509_free(ca);
         if (caKey) EVP_PKEY_free(caKey);
-        return fail("stored identity unreadable");
+        return fail("stored CA unreadable");
     }
 
     EVP_PKEY *pkey = EVP_RSA_gen(2048);
-    X509 *cert = pkey ? X509_new() : nullptr;
-    if (!cert) {
-        if (pkey) EVP_PKEY_free(pkey);
-        X509_free(ca); EVP_PKEY_free(caKey);
-        return fail("client keygen failed");
-    }
-
-    X509_set_version(cert, 2);
-    unsigned char serial[8];
-    RAND_bytes(serial, sizeof serial);
-    serial[0] &= 0x7F;
-    BIGNUM *bn = BN_bin2bn(serial, sizeof serial, nullptr);
-    BN_to_ASN1_INTEGER(bn, X509_get_serialNumber(cert));
-    BN_free(bn);
-    X509_gmtime_adj(X509_getm_notBefore(cert), -60L * 60 * 24);
-    X509_gmtime_adj(X509_getm_notAfter(cert), 60L * 60 * 24 * 3650);
-
-    X509_NAME *name = X509_get_subject_name(cert);
-    auto add = [&](const char *field, const char *val) {
-        X509_NAME_add_entry_by_txt(name, field, MBSTRING_ASC,
-                                   reinterpret_cast<const unsigned char *>(val), -1, -1, 0);
-    };
-    add("C", "CA"); add("O", "LiaisonOS"); add("OU", "Mesh25"); add("CN", "mesh25-client");
-    X509_set_issuer_name(cert, X509_get_subject_name(ca));
-    X509_set_pubkey(cert, pkey);
-
-    X509V3_CTX ctx;
-    X509V3_set_ctx_nodb(&ctx);
-    X509V3_set_ctx(&ctx, ca, cert, nullptr, nullptr, 0);
-    auto addX = [&](int nid, const char *value) {
-        X509_EXTENSION *ex = X509V3_EXT_conf_nid(nullptr, &ctx, nid, value);
-        if (!ex) return false;
-        X509_add_ext(cert, ex, -1);
-        X509_EXTENSION_free(ex);
-        return true;
-    };
-    bool ok = addX(NID_basic_constraints, "critical,CA:FALSE")
-           && addX(NID_key_usage, "digitalSignature")
-           && addX(NID_ext_key_usage, "clientAuth")
-           && X509_sign(cert, caKey, EVP_sha256());
-
+    X509 *cert = pkey ? makeCert(pkey, "mesh25-client", ca, caKey,
+                                 false, "clientAuth", QByteArray()) : nullptr;
     PKCS12 *p12 = nullptr;
-    if (ok) {
+    if (cert) {
         STACK_OF(X509) *cas = sk_X509_new_null();
         sk_X509_push(cas, ca);
         p12 = PKCS12_create("atakatak", "mesh25-client", pkey, cert, cas,
@@ -313,7 +337,8 @@ QString exportClientCert(QString *err)
     }
     bool wrote = p12 && macP12(p12, "atakatak") && writeP12(p12, clientP12Path());
     if (p12) PKCS12_free(p12);
-    X509_free(cert); EVP_PKEY_free(pkey);
+    if (cert) X509_free(cert);
+    if (pkey) EVP_PKEY_free(pkey);
     X509_free(ca); EVP_PKEY_free(caKey);
     if (!wrote) return fail("client p12 build failed");
 
