@@ -62,6 +62,15 @@ QString pushToDownloads(const QString &src, const QString &name, const QString &
 #endif
 }
 
+// ATAK (BouncyCastle) rejects a p12 without an integrity MAC, and the classic
+// TAK tooling ships SHA1 MACs — not OpenSSL 3's SHA-256 default. Re-MAC ours
+// to match before it goes out.
+bool macP12(PKCS12 *p12, const char *pass)
+{
+    return PKCS12_set_mac(p12, pass, -1, nullptr, 0,
+                          PKCS12_DEFAULT_ITER, EVP_sha1()) == 1;
+}
+
 bool writeP12(PKCS12 *p12, const QString &path)
 {
     BIO *bp = BIO_new_file(path.toLocal8Bit().constData(), "wb");
@@ -205,12 +214,12 @@ QString exportTruststore(QString *err)
     PKCS12 *p12 = PKCS12_create("atakatak", "Mesh25-CA", nullptr, nullptr, cas,
                                 NID_pbe_WithSHA1And3_Key_TripleDES_CBC,
                                 NID_pbe_WithSHA1And3_Key_TripleDES_CBC,
-                                PKCS12_DEFAULT_ITER, -1, 0);
+                                PKCS12_DEFAULT_ITER, PKCS12_DEFAULT_ITER, 0);
     sk_X509_free(cas);
     X509_free(cert);
     if (!p12) return fail("PKCS12_create failed");
 
-    bool wrote = writeP12(p12, p12Path());
+    bool wrote = macP12(p12, "atakatak") && writeP12(p12, p12Path());
     PKCS12_free(p12);
     if (!wrote) return fail("cannot write " + p12Path());
 
@@ -223,10 +232,19 @@ QString exportClientCert(QString *err)
     auto fail = [&](const QString &m) { if (err) *err = m; return QString(); };
     if (!ensure(err)) return QString();
 
-    // Reuse the client p12 built on a previous start.
-    if (QFile::exists(clientP12Path()))
-        return pushToDownloads(clientP12Path(), "mesh25-client.p12",
-                               "application/x-pkcs12", err);
+    // Reuse the client p12 built on a previous start — but only if it parses
+    // and carries a MAC (early builds wrote MAC-less ones ATAK rejects).
+    if (QFile::exists(clientP12Path())) {
+        BIO *bo = BIO_new_file(clientP12Path().toLocal8Bit().constData(), "rb");
+        PKCS12 *old = bo ? d2i_PKCS12_bio(bo, nullptr) : nullptr;
+        if (bo) BIO_free(bo);
+        const bool good = old && PKCS12_mac_present(old);
+        if (old) PKCS12_free(old);
+        if (good)
+            return pushToDownloads(clientP12Path(), "mesh25-client.p12",
+                                   "application/x-pkcs12", err);
+        QFile::remove(clientP12Path());
+    }
 
     // Load this phone's CA (the server identity) to sign the client cert with.
     BIO *bc = BIO_new_mem_buf(g_certPem.constData(), g_certPem.size());
@@ -290,10 +308,10 @@ QString exportClientCert(QString *err)
         p12 = PKCS12_create("atakatak", "mesh25-client", pkey, cert, cas,
                             NID_pbe_WithSHA1And3_Key_TripleDES_CBC,
                             NID_pbe_WithSHA1And3_Key_TripleDES_CBC,
-                            PKCS12_DEFAULT_ITER, -1, 0);
+                            PKCS12_DEFAULT_ITER, PKCS12_DEFAULT_ITER, 0);
         sk_X509_free(cas);
     }
-    bool wrote = p12 && writeP12(p12, clientP12Path());
+    bool wrote = p12 && macP12(p12, "atakatak") && writeP12(p12, clientP12Path());
     if (p12) PKCS12_free(p12);
     X509_free(cert); EVP_PKEY_free(pkey);
     X509_free(ca); EVP_PKEY_free(caKey);
