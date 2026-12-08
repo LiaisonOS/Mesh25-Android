@@ -39,8 +39,9 @@ Set it up once in ATAK:
      unchecked (no username/password — the bridge has no enrollment)
    - Truststore: import `mesh25-truststore.p12` from Downloads (`atakatak`)
    - Client certificate: import `mesh25-client.p12` from Downloads (`atakatak`)
-3. Connect — the indicator goes green, and GeoChat (All Chat Rooms) rides the
-   mesh.
+3. Connect — if ATAK pops a username/password dialog, just **cancel** it
+   (that's its cert-enrollment wizard; the bridge has none). The indicator
+   goes green, and GeoChat (All Chat Rooms) rides the mesh.
 
 A separate ATAK tablet on the same LAN can use the same server entry with the
 phone's LAN address instead of `127.0.0.1` (the generated certificate includes
