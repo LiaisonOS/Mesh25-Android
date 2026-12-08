@@ -22,6 +22,7 @@ qt_add_executable(Mesh25
     src/Notify.cpp
     src/CotBridge.h
     src/CotBridge.cpp
+    src/TakIdentity.cpp
     src/UsbSerial.h
     src/UsbSerial.cpp
     # Reused C++ engine (plain copy — see feedback_mesh25_android_copy_not_share).
