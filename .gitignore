@@ -1,0 +1,18 @@
+# Build output lives outside the tree (Mesh25-build*, qt-cmake), but just in case
+build*/
+*.apk
+*.aab
+
+# Logs and editor leftovers
+*.log
+*.user
+*.autosave
+
+# Android/Qt local config
+local.properties
+.gradle/
+.cxx/
+
+# Keystores never live here (they are in ../keystores), belt and suspenders
+*.jks
+*.keystore

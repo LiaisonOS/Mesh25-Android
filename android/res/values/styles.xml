@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Lime status bar with dark icons (lime is light). Applied to QtActivity
+         via android:theme in the manifest. -->
+    <style name="Mesh25Theme" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:statusBarColor">#A3E635</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>
