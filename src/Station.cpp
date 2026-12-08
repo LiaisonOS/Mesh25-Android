@@ -459,6 +459,11 @@ void Station::scan()
     // permission — list them FIRST, so a USB-only radio (e.g. TH-D72) works even
     // when Bluetooth is off or its permission is denied. "usb:<id>".
     m_devices.clear();
+    // TNC25: the soft modem app on this phone (KISS over TCP, like
+    // direwolf on a LiaisonOS box). Always offered; connecting simply fails
+    // with a retry if the app is not running.
+    m_devices << (QStringLiteral("TNC25 (this phone)") + QChar(0x1)
+                  + QStringLiteral("tcp:127.0.0.1:8001"));
     for (const QString &u : UsbSerial::listDevices()) {
         const QStringList p = u.split(QChar(0x1));
         if (p.size() == 2)

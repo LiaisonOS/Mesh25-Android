@@ -8,6 +8,7 @@
 #include <QBluetoothSocket>
 #include <QBluetoothAddress>
 #include <QBluetoothUuid>
+#include <QTcpSocket>
 #include <QTimer>
 #include <QDebug>
 
@@ -33,10 +34,13 @@ void KissTnc::open(const QString &device, int baud)
     close();                                  // drop any previous link (keeps m_want)
     m_want = true;
     m_decoder.reset();
-    // "usb:<deviceId>" selects the USB-serial transport; anything else is a
-    // Bluetooth address (classic SPP).
+    // "usb:<deviceId>" selects the USB-serial transport, "tcp:host:port" the
+    // TCP KISS transport (LiaisonTNC soft modem, direwolf-style); anything
+    // else is a Bluetooth address (classic SPP).
     m_isUsb = m_device.startsWith(QLatin1String("usb:"));
+    m_isTcp = m_device.startsWith(QLatin1String("tcp:"));
     if (m_isUsb) { openUsb(baud); return; }
+    if (m_isTcp) { openTcp(); return; }
     m_sock = new QBluetoothSocket(QBluetoothServiceInfo::RfcommProtocol, this);
     connect(m_sock, &QBluetoothSocket::connected,    this, &KissTnc::onConnected);
     connect(m_sock, &QBluetoothSocket::disconnected, this, &KissTnc::onDisconnected);
@@ -68,6 +72,29 @@ void KissTnc::openUsb(int baud)
     m_usb->open(id, baud > 0 ? baud : 9600);
 }
 
+void KissTnc::openTcp()
+{
+    // "tcp:host:port" — bare "tcp:" means LiaisonTNC on this phone.
+    QString hostport = m_device.mid(4);
+    if (hostport.isEmpty()) hostport = QStringLiteral("127.0.0.1:8001");
+    const int colon = hostport.lastIndexOf(QChar(':'));
+    const QString host = (colon > 0) ? hostport.left(colon) : hostport;
+    const quint16 port = (colon > 0) ? quint16(hostport.mid(colon + 1).toUInt()) : 8001;
+
+    m_tcp = new QTcpSocket(this);
+    connect(m_tcp, &QTcpSocket::connected,    this, &KissTnc::onConnected);
+    connect(m_tcp, &QTcpSocket::disconnected, this, &KissTnc::onDisconnected);
+    connect(m_tcp, &QTcpSocket::readyRead,    this, &KissTnc::onReadyRead);
+    connect(m_tcp, &QTcpSocket::errorOccurred, this,
+            [this](QAbstractSocket::SocketError) {
+        setStatus(m_tcp ? m_tcp->errorString() : QStringLiteral("link error"));
+        if (m_up) { m_up = false; emit closed(); }
+        retryConnect();
+    });
+    setStatus(QStringLiteral("connecting to %1:%2…").arg(host).arg(port));
+    m_tcp->connectToHost(host, port);
+}
+
 void KissTnc::close()
 {
     m_want = false;
@@ -77,6 +104,12 @@ void KissTnc::close()
         m_sock = nullptr;
         s->close();
         s->deleteLater();
+    }
+    if (m_tcp) {
+        QTcpSocket *t = m_tcp;
+        m_tcp = nullptr;
+        t->close();
+        t->deleteLater();
     }
     if (m_usb) m_usb->close();                 // reused across reconnects (kept)
     if (m_up) { m_up = false; emit closed(); }
@@ -106,12 +139,14 @@ void KissTnc::retryConnect()
 bool KissTnc::isConnected() const
 {
     if (m_isUsb) return m_usb && m_usb->isConnected();
+    if (m_isTcp) return m_tcp && m_tcp->state() == QAbstractSocket::ConnectedState;
     return m_sock && m_sock->state() == QBluetoothSocket::SocketState::ConnectedState;
 }
 
 qint64 KissTnc::pendingBytes() const
 {
     if (m_isUsb) return 0;                      // Java write is fire-and-forget
+    if (m_isTcp) return m_tcp ? m_tcp->bytesToWrite() : 0;
     return m_sock ? m_sock->bytesToWrite() : 0;
 }
 
@@ -120,7 +155,8 @@ void KissTnc::onConnected()
     m_up = true;
     setStatus(QStringLiteral("connected to %1").arg(m_device));
     emit kissState(true, m_isUsb ? QStringLiteral("USB serial up")
-                                  : QStringLiteral("Bluetooth SPP up"));
+                   : m_isTcp   ? QStringLiteral("TCP KISS up")
+                                : QStringLiteral("Bluetooth SPP up"));
     emit opened();
 }
 
@@ -133,6 +169,7 @@ void KissTnc::onDisconnected()
 
 void KissTnc::onReadyRead()
 {
+    if (m_tcp)  { handleIncoming(m_tcp->readAll());  return; }
     if (!m_sock) return;
     handleIncoming(m_sock->readAll());
 }
@@ -176,6 +213,10 @@ qint64 KissTnc::writeRaw(const QByteArray &kiss)
         if (!m_usb) return -1;
         m_usb->write(kiss);
         return kiss.size();                     // Java write is fire-and-forget
+    }
+    if (m_isTcp) {
+        if (!m_tcp) return -1;
+        return m_tcp->write(kiss.constData(), kiss.size());
     }
     if (!m_sock) return -1;
     return m_sock->write(kiss.constData(), kiss.size());

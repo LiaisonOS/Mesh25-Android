@@ -17,6 +17,7 @@
 #include "UsbSerial.h"
 
 class QBluetoothSocket;
+class QTcpSocket;
 class QTimer;
 
 class KissTnc : public QObject {
@@ -56,13 +57,16 @@ private slots:
 private:
     void setStatus(const QString &s);
     void openUsb(int baud);                  // "usb:<id>" transport path
-    void handleIncoming(const QByteArray &chunk);  // KISS decode (both transports)
+    void openTcp();                          // "tcp:host:port" transport path (LiaisonTNC)
+    void handleIncoming(const QByteArray &chunk);  // KISS decode (all transports)
     qint64 writeRaw(const QByteArray &kiss);       // to whichever transport is active
 
     QString           m_device;
     QBluetoothSocket *m_sock  = nullptr;
+    QTcpSocket       *m_tcp   = nullptr;      // TCP KISS transport (LiaisonTNC soft modem)
     UsbSerial        *m_usb   = nullptr;      // USB-serial transport (Android JNI bridge)
-    bool              m_isUsb = false;        // current transport is USB, not Bluetooth
+    bool              m_isUsb = false;        // current transport is USB
+    bool              m_isTcp = false;        // current transport is TCP KISS
     QTimer           *m_retry = nullptr;
     QString           m_status;
     bool              m_up = false;          // told the engine "opened" and not "closed" since
